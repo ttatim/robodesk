@@ -3,7 +3,8 @@ Pipeline Diário Completo - Robodesk
 Encadeia automaticamente:
 1. Discovery de URLs (páginas de categoria/busca)
 2. Download dos vídeos da fila (limite 500/dia) para /Volumes/Backup01/velveton/videos
-3. Análise de qualidade + organização em pastas (HD / FullHD / 4K + categoria) em organized/
+   - Downloads simultâneos de fontes diferentes (ex: xnxx + xvideos + pornhub)
+3. Análise de qualidade + organização em pastas
 4. Remux com faststart
 5. Remoção de marcas d'água / logos
 
@@ -116,6 +117,7 @@ def run_pipeline(
     organized_root: str = ORGANIZED_DIR,
     proxy: str = None,
     dry_run_organize: bool = False,
+    max_concurrent: int = 3,
 ):
     logger.info("=" * 60)
     logger.info("INICIANDO PIPELINE DIÁRIO")
@@ -129,7 +131,7 @@ def run_pipeline(
     else:
         logger.info("Nenhuma fonte no banco, usando arquivo de listagem")
 
-    crawler = VideoCrawler(db_config, download_dir=VIDEOS_DIR, proxy=proxy, delay=2.0)
+    crawler = VideoCrawler(db_config, download_dir=VIDEOS_DIR, proxy=proxy, delay=2.0, max_concurrent=max_concurrent)
     total_discovered = 0
     try:
         for url in listing_urls:
@@ -146,10 +148,10 @@ def run_pipeline(
     finally:
         crawler.close()
 
-    logger.info("--- ETAPA 2: Download dos vídeos da fila ---")
-    crawler = VideoCrawler(db_config, download_dir=VIDEOS_DIR, proxy=proxy, delay=1.5)
+    logger.info("--- ETAPA 2: Download dos vídeos da fila (paralelo por fonte) ---")
+    crawler = VideoCrawler(db_config, download_dir=VIDEOS_DIR, proxy=proxy, delay=1.5, max_concurrent=max_concurrent)
     try:
-        processed = crawler.process_pending(limit=download_limit, download=True)
+        processed = crawler.process_pending(limit=download_limit, download=True, concurrent=True)
         logger.info(f"Download finalizado. Vídeos processados: {processed}")
     except Exception as e:
         logger.error(f"Erro na etapa de download: {e}")
@@ -190,6 +192,8 @@ def main():
     parser.add_argument("--proxy", help="Proxy (opcional)")
     parser.add_argument("--dry-run-organize", action="store_true",
                         help="Simular a etapa de organização (não move arquivos)")
+    parser.add_argument("--concurrent", type=int, default=3,
+                        help="Número de downloads simultâneos de fontes diferentes (padrão 3)")
     args = parser.parse_args()
 
     DB_CONFIG = get_db_config()
@@ -209,6 +213,7 @@ def main():
         organized_root=args.organized_root,
         proxy=args.proxy,
         dry_run_organize=args.dry_run_organize,
+        max_concurrent=args.concurrent,
     )
 
 
