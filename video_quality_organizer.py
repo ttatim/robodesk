@@ -3,26 +3,12 @@ Robô Organizador de Qualidade de Vídeos
 Analisa os vídeos baixados (via ffprobe), classifica por qualidade
 (HD, Full HD, 4K) e organiza em pastas por qualidade + categoria.
 
-Valida se o arquivo é um vídeo legível antes de mover.
-Faz remux com -movflags +faststart para compatibilidade com navegadores.
-Arquivos corrompidos ou inválidos são marcados e podem ser removidos.
-
-Estrutura final em /Volumes/Backup01/velveton/organized/:
-organized/
-├── 4K/
-│   ├── Anal/
-│   └── Milf/
-├── FullHD/
-│   └── Amateur/
-└── HD/
-    └── Teen/
-
-Requisitos:
-- FFmpeg / ffprobe instalado e no PATH
-- Banco MySQL com a tabela `videos` (do crawler principal)
+Agora também consegue organizar arquivos diretamente da pasta videos/
+mesmo que ainda não estejam registrados no banco.
 
 Uso:
 python video_quality_organizer.py --organize
+python video_quality_organizer.py --organize --from-folder /Volumes/Backup01/velveton/videos
 """
 
 import os
@@ -41,9 +27,10 @@ from mysql.connector import Error
 from video_crawler_enhanced import get_db_config
 
 try:
-    from config import ORGANIZED_DIR
+    from config import ORGANIZED_DIR, VIDEOS_DIR
 except ImportError:
     ORGANIZED_DIR = "/Volumes/Backup01/velveton/organized"
+    VIDEOS_DIR = "/Volumes/Backup01/velveton/videos"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -202,7 +189,7 @@ class VideoOrganizer:
 
         self.cursor.execute(query)
         videos = self.cursor.fetchall()
-        logger.info(f"Encontrados {len(videos)} vídeos para organizar")
+        logger.info(f"Encontrados {len(videos)} vídeos no banco para organizar")
 
         moved = 0
         invalid = 0
@@ -213,8 +200,81 @@ class VideoOrganizer:
             elif result == "invalid":
                 invalid += 1
 
-        logger.info(f"Organização concluída. Movidos: {moved} | Inválidos: {invalid} | Total: {len(videos)}")
+        logger.info(f"Organização do banco concluída. Movidos: {moved} | Inválidos: {invalid} | Total: {len(videos)}")
         return moved
+
+    def organize_from_folder(self, folder: str, limit: Optional[int] = None):
+        """Organiza arquivos de vídeo diretamente de uma pasta (ex: videos/)."""
+        folder_path = Path(folder)
+        if not folder_path.exists():
+            logger.error(f"Pasta não encontrada: {folder}")
+            return 0
+
+        video_exts = {".mp4", ".mkv", ".webm", ".avi", ".mov", ".flv"}
+        files = [f for f in folder_path.iterdir() if f.is_file() and f.suffix.lower() in video_exts]
+
+        if limit:
+            files = files[:limit]
+
+        logger.info(f"Encontrados {len(files)} arquivos de vídeo em {folder}")
+
+        moved = 0
+        invalid = 0
+        for file_path in files:
+            result = self._process_file_direct(str(file_path))
+            if result == "moved":
+                moved += 1
+            elif result == "invalid":
+                invalid += 1
+
+        logger.info(f"Organização da pasta concluída. Movidos: {moved} | Inválidos: {invalid} | Total: {len(files)}")
+        return moved
+
+    def _process_file_direct(self, file_path: str) -> str:
+        """Processa um arquivo diretamente (sem depender de registro no banco)."""
+        if not os.path.exists(file_path):
+            return "missing"
+
+        if not is_valid_video(file_path):
+            logger.warning(f"Arquivo inválido ou corrompido: {file_path}")
+            if self.delete_invalid:
+                os.remove(file_path)
+            return "invalid"
+
+        resolution = get_video_resolution(file_path)
+        if not resolution:
+            logger.warning(f"Não foi possível obter resolução de {file_path}")
+            return "invalid"
+
+        width, height = resolution
+        quality = classify_quality(height)
+        category = "Sem_Categoria"  # sem metadados do banco
+
+        dest_dir = self.organized_root / quality / category
+        dest_file = dest_dir / Path(file_path).name
+
+        logger.info(f"{Path(file_path).name[:50]}... | {width}x{height} → {quality}/{category}")
+
+        if self.dry_run:
+            logger.info(f"[DRY-RUN] Moveria para: {dest_file}")
+            return "moved"
+
+        dest_dir.mkdir(parents=True, exist_ok=True)
+
+        remuxed = remux_faststart(file_path)
+        source_to_move = remuxed if remuxed else file_path
+
+        try:
+            shutil.move(source_to_move, dest_file)
+            if remuxed and os.path.exists(file_path):
+                os.remove(file_path)
+            logger.info(f"Movido com sucesso: {dest_file}")
+            return "moved"
+        except Exception as e:
+            logger.error(f"Erro ao mover {file_path}: {e}")
+            if remuxed and os.path.exists(remuxed):
+                os.remove(remuxed)
+            return "error"
 
     def _process_one(self, video: Dict) -> str:
         file_path = video["file_path"]
@@ -297,7 +357,8 @@ class VideoOrganizer:
 
 def main():
     parser = argparse.ArgumentParser(description="Organizador de qualidade de vídeos")
-    parser.add_argument("--organize", action="store_true", help="Organizar vídeos")
+    parser.add_argument("--organize", action="store_true", help="Organizar vídeos do banco")
+    parser.add_argument("--from-folder", help="Organizar arquivos diretamente desta pasta (ex: videos/)")
     parser.add_argument("--dry-run", action="store_true", help="Simular sem mover arquivos")
     parser.add_argument("--delete-invalid", action="store_true", help="Apagar arquivos inválidos/corrompidos")
     parser.add_argument("--limit", type=int, help="Limitar quantidade de vídeos")
@@ -306,7 +367,7 @@ def main():
 
     DB_CONFIG = get_db_config()
 
-    if not args.organize:
+    if not args.organize and not args.from_folder:
         parser.print_help()
         return
 
@@ -317,7 +378,10 @@ def main():
         delete_invalid=args.delete_invalid
     )
     try:
-        organizer.organize_all(limit=args.limit)
+        if args.from_folder:
+            organizer.organize_from_folder(args.from_folder, limit=args.limit)
+        else:
+            organizer.organize_all(limit=args.limit)
     finally:
         organizer.close()
 
