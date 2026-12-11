@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block title %}Dashboard{% endblock %}
+{% block content %}
+<h2 class="mb-4">Dashboard</h2>
+<div class="row mb-4">
+    <div class="col-md-4">
+        <div class="card card-stat">
+            <div class="card-body">
+                <h5 class="card-title">Total de Vídeos</h5>
+                <h2>{{ total_videos }}</h2>
+            </div>
+        </div>
+    </div>
+    <div class="col-md-4">
+        <div class="card card-stat">
+            <div class="card-body">
+                <h5 class="card-title">Na Fila (pending)</h5>
+                <h2>{{ queue.get('pending', 0) }}</h2>
+            </div>
+        </div>
+    </div>
+    <div class="col-md-4">
+        <div class="card card-stat">
+            <div class="card-body">
+                <h5 class="card-title">Baixados</h5>
+                <h2>{{ queue.get('downloaded', 0) }}</h2>
+            </div>
+        </div>
+    </div>
+</div>
+
+<h4>Fontes Recentes</h4>
+<div class="table-responsive">
+    <table class="table table-striped">
+        <thead>
+            <tr>
+                <th>Site</th>
+                <th>URL</th>
+                <th>Manual</th>
+                <th>Próxima Verificação</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for s in sources %}
+            <tr>
+                <td>{{ s.site_name }}</td>
+                <td><small>{{ s.start_url[:60] }}...</small></td>
+                <td>{% if s.is_manual %}<span class="badge bg-warning">Sim</span>{% else %}Não{% endif %}</td>
+                <td>{{ s.next_check or '-' }}</td>
+            </tr>
+            {% else %}
+            <tr><td colspan="4" class="text-center">Nenhuma fonte cadastrada</td></tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% endblock %}

@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% block title %}Fontes de Discovery{% endblock %}
+{% block content %}
+<h2 class="mb-4">Fontes de Discovery</h2>
+
+<div class="card mb-4">
+    <div class="card-header">Adicionar Nova Fonte</div>
+    <div class="card-body">
+        <form method="post">
+            <div class="row">
+                <div class="col-md-4 mb-3">
+                    <label class="form-label">Nome do Site</label>
+                    <input type="text" name="site_name" class="form-control" placeholder="Ex: Xvideos" required>
+                </div>
+                <div class="col-md-6 mb-3">
+                    <label class="form-label">URL Inicial (categoria/busca)</label>
+                    <input type="url" name="start_url" class="form-control" placeholder="https://..." required>
+                </div>
+                <div class="col-md-2 mb-3 d-flex align-items-end">
+                    <div class="form-check">
+                        <input class="form-check-input" type="checkbox" name="is_manual" id="manual">
+                        <label class="form-check-label" for="manual">Manual (prioritário)</label>
+                    </div>
+                </div>
+            </div>
+            <button type="submit" class="btn btn-success"><i class="bi bi-plus"></i> Adicionar</button>
+        </form>
+    </div>
+</div>
+
+<div class="table-responsive">
+    <table class="table table-hover">
+        <thead class="table-dark">
+            <tr>
+                <th>Site</th>
+                <th>URL</th>
+                <th>Manual</th>
+                <th>Último Uso</th>
+                <th>Próxima Verificação</th>
+                <th>Ações</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for s in sources %}
+            <tr>
+                <td>{{ s.site_name }}</td>
+                <td><a href="{{ s.start_url }}" target="_blank"><small>{{ s.start_url[:50] }}...</small></a></td>
+                <td>{% if s.is_manual %}<span class="badge bg-warning text-dark">Sim</span>{% else %}<span class="badge bg-secondary">Não</span>{% endif %}</td>
+                <td>{{ s.last_used or '-' }}</td>
+                <td>{{ s.next_check or 'Imediato' }}</td>
+                <td>
+                    <a href="{{ url_for('delete_source', sid=s.id) }}" class="btn btn-sm btn-outline-danger" onclick="return confirm('Remover?')">
+                        <i class="bi bi-trash"></i>
+                    </a>
+                </td>
+            </tr>
+            {% else %}
+            <tr><td colspan="6" class="text-center">Nenhuma fonte cadastrada ainda</td></tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% endblock %}

@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}Vídeos{% endblock %}
+{% block content %}
+<h2 class="mb-4">Vídeos Baixados</h2>
+<p class="text-muted">Total: {{ total }}</p>
+<div class="table-responsive">
+    <table class="table table-sm table-striped">
+        <thead>
+            <tr>
+                <th>Título</th>
+                <th>Fonte</th>
+                <th>Duração</th>
+                <th>Qualidade</th>
+                <th>Data</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for v in videos %}
+            <tr>
+                <td>{{ v.title[:70] }}{% if v.title|length > 70 %}...{% endif %}</td>
+                <td>{{ v.source }}</td>
+                <td>{{ v.duration_string or '-' }}</td>
+                <td>
+                    {% if v.quality == '4K' %}<span class="badge bg-success">4K</span>
+                    {% elif v.quality == 'FullHD' %}<span class="badge bg-primary">Full HD</span>
+                    {% elif v.quality == 'HD' %}<span class="badge bg-info">HD</span>
+                    {% else %}-{% endif %}
+                </td>
+                <td>{{ v.downloaded_at }}</td>
+            </tr>
+            {% else %}
+            <tr><td colspan="5" class="text-center">Nenhum vídeo ainda</td></tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+<nav>
+    <ul class="pagination">
+        {% if page > 1 %}
+        <li class="page-item"><a class="page-link" href="?page={{ page-1 }}">Anterior</a></li>
+        {% endif %}
+        <li class="page-item active"><span class="page-link">{{ page }}</span></li>
+        {% if videos|length == per_page %}
+        <li class="page-item"><a class="page-link" href="?page={{ page+1 }}">Próximo</a></li>
+        {% endif %}
+    </ul>
+</nav>
+{% endblock %}
