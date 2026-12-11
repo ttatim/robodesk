@@ -1,0 +1,7 @@
+yt-dlp
+mysql-connector-python
+requests
+beautifulsoup4
+lxml
+Flask
+Flask-Login

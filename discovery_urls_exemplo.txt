@@ -1,0 +1,7 @@
+# Exemplos de URLs de discovery (páginas de listagem/categoria/busca)
+# Use com: python video_crawler_enhanced.py --discover "URL_AQUI"
+
+# Xvideos - busca
+https://www.xvideos.com/?k=search_term
+
+# Adicione páginas reais de listagem que o yt-dlp suporte

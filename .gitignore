@@ -1,0 +1,17 @@
+videos/
+organized/
+downloads/
+__pycache__/
+*.pyc
+*.pyo
+*.log
+*.mp4
+*.mkv
+*.webm
+*.flv
+.env
+.venv/
+venv/
+.idea/
+.vscode/
+*.info.json
