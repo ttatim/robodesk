@@ -3,20 +3,11 @@ Crawler Completo de Vídeos + Discovery de URLs
 Python + yt-dlp + MySQL
 
 Funcionalidades:
-- Download de vídeos individuais ou playlists (YouTube, Xvideos, Porntube, Pornhub, XNXX etc.)
-- Discovery automático de URLs a partir de páginas de listagem/categoria/busca de sites adultos
+- Download de vídeos individuais ou playlists
+- Discovery automático de URLs
+- Downloads simultâneos de fontes diferentes (ex: 1 xnxx + 1 xvideos + 1 pornhub ao mesmo tempo)
 - Fila de pendentes no MySQL
-- Metadados completos salvos no banco
-- Rate limiting, retries, logging, filtros
-- Suporte a proxy
-- Evita download de duplicatas (verifica URL já existente em videos e discovered_urls)
-
-AVISO LEGAL IMPORTANTE:
-- Este script é para fins educacionais e uso pessoal.
-- Baixar conteúdo pode violar Termos de Serviço dos sites.
-- No Brasil, cópia privada sem lucro geralmente não é crime, mas pode gerar responsabilidade civil.
-- NUNCA use para conteúdo ilegal, especialmente qualquer material envolvendo menores de idade.
-- Respeite direitos autorais e use apenas conteúdo que você tem permissão ou para uso privado legítimo.
+- Evita duplicatas
 """
 
 import os
@@ -28,6 +19,7 @@ from datetime import datetime
 from typing import Optional, Dict, Any, List
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urljoin, urlparse
+from collections import defaultdict
 
 import mysql.connector
 from mysql.connector import Error
@@ -35,13 +27,11 @@ import yt_dlp
 import requests
 from bs4 import BeautifulSoup
 
-# Paths locais do disco
 try:
     from config import VIDEOS_DIR
 except ImportError:
     VIDEOS_DIR = "/Volumes/Backup01/velveton/videos"
 
-# ==================== CONFIGURAÇÃO DE LOGGING ====================
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -54,7 +44,6 @@ logger = logging.getLogger(__name__)
 
 
 def get_db_config() -> Dict[str, Any]:
-    """Lê configuração do MySQL. Prioriza config.py, depois variáveis de ambiente."""
     try:
         from config import DB_CONFIG as cfg
         if cfg.get("password") and cfg.get("password") != "sua_senha":
@@ -71,13 +60,25 @@ def get_db_config() -> Dict[str, Any]:
     }
 
 
+def extract_source(url: str, fallback: str = "unknown") -> str:
+    """Extrai o domínio como fonte para agrupar downloads."""
+    try:
+        domain = urlparse(url).netloc.lower()
+        if domain.startswith("www."):
+            domain = domain[4:]
+        return domain or fallback
+    except Exception:
+        return fallback
+
+
 class VideoCrawler:
     def __init__(self, db_config: Dict[str, Any], download_dir: str = VIDEOS_DIR,
-                 proxy: Optional[str] = None, delay: float = 1.5):
+                 proxy: Optional[str] = None, delay: float = 1.5, max_concurrent: int = 3):
         self.db_config = db_config
         self.download_dir = download_dir
         self.proxy = proxy
         self.delay = delay
+        self.max_concurrent = max_concurrent
         os.makedirs(download_dir, exist_ok=True)
         self.connection = None
         self.cursor = None
@@ -160,10 +161,11 @@ class VideoCrawler:
             opts["skip_download"] = True
         return opts
 
-    def _url_already_downloaded(self, url: str) -> bool:
+    def _url_already_downloaded(self, url: str, cursor=None) -> bool:
+        cur = cursor or self.cursor
         try:
-            self.cursor.execute("SELECT id FROM videos WHERE url = %s LIMIT 1", (url[:1000],))
-            return self.cursor.fetchone() is not None
+            cur.execute("SELECT id FROM videos WHERE url = %s LIMIT 1", (url[:1000],))
+            return cur.fetchone() is not None
         except Error:
             return False
 
@@ -196,7 +198,7 @@ class VideoCrawler:
 
             for video_url in list(links)[:max_videos]:
                 if not self._url_already_downloaded(video_url):
-                    self._insert_discovered(video_url, "scraped", listing_url)
+                    self._insert_discovered(video_url, extract_source(video_url), listing_url)
                     count += 1
 
             logger.info(f"BeautifulSoup encontrou {count} URLs novas")
@@ -227,7 +229,7 @@ class VideoCrawler:
                     if self._url_already_downloaded(video_url):
                         continue
 
-                    source = entry.get("extractor") or info.get("extractor") or "unknown"
+                    source = extract_source(video_url, entry.get("extractor") or "unknown")
                     self._insert_discovered(video_url, source, listing_url)
                     count += 1
                     if count >= max_videos:
@@ -254,51 +256,48 @@ class VideoCrawler:
         except Error as e:
             logger.warning(f"Erro ao inserir URL descoberta: {e}")
 
-    def process_pending(self, limit: int = 10, download: bool = True,
-                        min_duration: Optional[int] = None) -> int:
-        self.cursor.execute("""
-            SELECT id, url, source FROM discovered_urls
-            WHERE status = 'pending'
-            ORDER BY discovered_at ASC
-            LIMIT %s
-        """, (limit,))
-        pending = self.cursor.fetchall()
+    def _process_one_item(self, item: Dict, download: bool, min_duration: Optional[int]) -> str:
+        """Processa um item de forma isolada (cria conexão própria para thread-safety)."""
+        conn = None
+        cur = None
+        try:
+            conn = mysql.connector.connect(**self.db_config)
+            cur = conn.cursor(dictionary=True)
 
-        processed = 0
-        skipped = 0
-        for item in pending:
             url = item["url"]
+            item_id = item["id"]
 
-            if self._url_already_downloaded(url):
-                logger.info(f"Pulando duplicata (já baixado): {url[:80]}")
-                self.cursor.execute("""
+            if self._url_already_downloaded(url, cursor=cur):
+                cur.execute("""
                     UPDATE discovered_urls
                     SET status = 'downloaded', processed_at = NOW()
                     WHERE id = %s
-                """, (item["id"],))
-                self.connection.commit()
-                skipped += 1
-                continue
+                """, (item_id,))
+                conn.commit()
+                return "skipped"
 
-            self.cursor.execute("UPDATE discovered_urls SET status = 'downloading' WHERE id = %s", (item["id"],))
-            self.connection.commit()
+            cur.execute("UPDATE discovered_urls SET status = 'downloading' WHERE id = %s", (item_id,))
+            conn.commit()
 
-            success = self.process_url(url, download=download, min_duration=min_duration)
+            success = self._download_and_save(url, download, min_duration, conn, cur)
             new_status = "downloaded" if success else "failed"
-            self.cursor.execute("""
+            cur.execute("""
                 UPDATE discovered_urls
                 SET status = %s, processed_at = NOW()
                 WHERE id = %s
-            """, (new_status, item["id"]))
-            self.connection.commit()
-            processed += 1
-            time.sleep(self.delay)
+            """, (new_status, item_id))
+            conn.commit()
+            return "processed" if success else "failed"
+        except Exception as e:
+            logger.error(f"Erro no processamento de {item.get('url', '')[:60]}: {e}")
+            return "error"
+        finally:
+            if cur:
+                cur.close()
+            if conn and conn.is_connected():
+                conn.close()
 
-        logger.info(f"Processados {processed} itens | Pulados (duplicatas): {skipped}")
-        return processed
-
-    def process_url(self, url: str, download: bool = True,
-                    min_duration: Optional[int] = None) -> bool:
+    def _download_and_save(self, url: str, download: bool, min_duration: Optional[int], conn, cur) -> bool:
         try:
             with yt_dlp.YoutubeDL(self._get_ydl_opts(download=download)) as ydl:
                 info = ydl.extract_info(url, download=download)
@@ -308,7 +307,7 @@ class VideoCrawler:
                 if "entries" in info and info["entries"]:
                     for entry in info["entries"]:
                         if entry:
-                            self._save_video(entry, entry.get("webpage_url") or url)
+                            self._save_video(entry, entry.get("webpage_url") or url, conn, cur)
                     return True
 
                 duration = info.get("duration")
@@ -316,13 +315,13 @@ class VideoCrawler:
                     logger.info(f"Pulando {url} - duração {duration}s < {min_duration}s")
                     return False
 
-                self._save_video(info, url)
+                self._save_video(info, url, conn, cur)
                 return True
         except Exception as e:
             logger.error(f"Erro ao processar {url}: {e}")
             return False
 
-    def _save_video(self, info: Dict, original_url: str):
+    def _save_video(self, info: Dict, original_url: str, conn, cur):
         try:
             file_path = None
             file_size = None
@@ -335,7 +334,7 @@ class VideoCrawler:
                 "video_id": info.get("id"),
                 "title": (info.get("title") or "")[:500],
                 "url": original_url[:1000],
-                "source": info.get("extractor_key") or info.get("extractor") or "unknown",
+                "source": extract_source(original_url, info.get("extractor_key") or info.get("extractor") or "unknown"),
                 "extractor": info.get("extractor"),
                 "duration": info.get("duration"),
                 "duration_string": info.get("duration_string"),
@@ -352,7 +351,7 @@ class VideoCrawler:
                 "raw_info": json.dumps(yt_dlp.YoutubeDL.sanitize_info(info), ensure_ascii=False, default=str),
             }
 
-            self.cursor.execute("""
+            cur.execute("""
                 INSERT INTO videos (
                     video_id, title, url, source, extractor, duration, duration_string,
                     uploader, description, view_count, like_count, upload_date,
@@ -369,11 +368,85 @@ class VideoCrawler:
                     view_count = VALUES(view_count),
                     downloaded_at = CURRENT_TIMESTAMP
             """, data)
-            self.connection.commit()
+            conn.commit()
             logger.info(f"Salvo: {data['title'][:70]}")
         except Error as e:
             logger.error(f"Erro ao salvar vídeo no banco: {e}")
-            self.connection.rollback()
+            conn.rollback()
+
+    def process_pending(self, limit: int = 10, download: bool = True,
+                        min_duration: Optional[int] = None, concurrent: bool = True) -> int:
+        """
+        Processa URLs pendentes.
+        Se concurrent=True, baixa de fontes diferentes ao mesmo tempo
+        (ex: 1 de xnxx + 1 de xvideos + 1 de pornhub simultaneamente).
+        """
+        self.cursor.execute("""
+            SELECT id, url, source FROM discovered_urls
+            WHERE status = 'pending'
+            ORDER BY discovered_at ASC
+            LIMIT %s
+        """, (limit * 3,))  # pega mais para ter variedade de fontes
+        pending = self.cursor.fetchall()
+
+        if not pending:
+            logger.info("Nenhum item pendente na fila")
+            return 0
+
+        if not concurrent or self.max_concurrent <= 1:
+            # Modo sequencial (compatibilidade)
+            processed = 0
+            for item in pending[:limit]:
+                result = self._process_one_item(item, download, min_duration)
+                if result in ("processed", "skipped"):
+                    processed += 1
+                time.sleep(self.delay)
+            logger.info(f"Processados {processed} itens (sequencial)")
+            return processed
+
+        # Agrupa por fonte (domínio)
+        by_source = defaultdict(list)
+        for item in pending:
+            src = item.get("source") or extract_source(item["url"])
+            by_source[src].append(item)
+
+        # Seleciona 1 de cada fonte diferente para o lote paralelo
+        batch = []
+        sources_used = set()
+        for src, items in by_source.items():
+            if len(batch) >= self.max_concurrent:
+                break
+            if src not in sources_used and items:
+                batch.append(items[0])
+                sources_used.add(src)
+
+        # Se ainda não completou o lote, completa com outros
+        if len(batch) < self.max_concurrent:
+            for item in pending:
+                if item not in batch and len(batch) < self.max_concurrent:
+                    batch.append(item)
+
+        logger.info(f"Iniciando lote paralelo com {len(batch)} downloads de fontes diferentes: {list(sources_used)}")
+
+        processed = 0
+        with ThreadPoolExecutor(max_workers=min(self.max_concurrent, len(batch))) as executor:
+            futures = {
+                executor.submit(self._process_one_item, item, download, min_duration): item
+                for item in batch
+            }
+            for future in as_completed(futures):
+                result = future.result()
+                if result in ("processed", "skipped"):
+                    processed += 1
+
+        logger.info(f"Lote paralelo concluído. Processados: {processed}")
+        return processed
+
+    def process_url(self, url: str, download: bool = True,
+                    min_duration: Optional[int] = None) -> bool:
+        item = {"id": 0, "url": url, "source": extract_source(url)}
+        result = self._process_one_item(item, download, min_duration)
+        return result == "processed"
 
     def get_stats(self) -> Dict:
         self.cursor.execute("SELECT COUNT(*) as total FROM videos")
@@ -391,7 +464,7 @@ class VideoCrawler:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Crawler de Vídeos com Discovery")
+    parser = argparse.ArgumentParser(description="Crawler de Vídeos com Discovery e Downloads Paralelos")
     parser.add_argument("--discover", help="URL de listagem/categoria/busca para discovery")
     parser.add_argument("--max-discover", type=int, default=30, help="Máximo de URLs a descobrir")
     parser.add_argument("--process", type=int, default=0, help="Processar N URLs pendentes da fila")
@@ -400,11 +473,12 @@ def main():
     parser.add_argument("--min-duration", type=int, help="Duração mínima em segundos")
     parser.add_argument("--proxy", help="Proxy (ex: http://user:pass@host:port)")
     parser.add_argument("--stats", action="store_true", help="Mostrar estatísticas")
+    parser.add_argument("--concurrent", type=int, default=3, help="Número máximo de downloads simultâneos (fontes diferentes)")
     args = parser.parse_args()
 
     DB_CONFIG = get_db_config()
 
-    crawler = VideoCrawler(DB_CONFIG, proxy=args.proxy, delay=2.0)
+    crawler = VideoCrawler(DB_CONFIG, proxy=args.proxy, delay=2.0, max_concurrent=args.concurrent)
 
     try:
         if args.stats:
@@ -418,13 +492,13 @@ def main():
 
         if args.process > 0:
             crawler.process_pending(limit=args.process, download=not args.no_download,
-                                    min_duration=args.min_duration)
+                                    min_duration=args.min_duration, concurrent=True)
 
         if not any([args.discover, args.url, args.process, args.stats]):
             print("Nenhum comando especificado. Use --help para ver opções.")
             print("\nExemplos:")
             print("  python video_crawler_enhanced.py --discover 'https://www.xvideos.com/?k=exemplo' --max-discover 20")
-            print("  python video_crawler_enhanced.py --process 5")
+            print("  python video_crawler_enhanced.py --process 5 --concurrent 3")
             print("  python video_crawler_enhanced.py --url 'https://www.youtube.com/watch?v=...'")
             print("  python video_crawler_enhanced.py --stats")
 
