@@ -1,14 +1,15 @@
 """
-Pipeline Diário Completo - Robodesk
-Encadeia automaticamente:
-1. Discovery de URLs (páginas de categoria/busca)
-2. Download dos vídeos da fila (limite 500/dia) para /Volumes/Backup01/velveton/videos
-   - Downloads simultâneos de fontes diferentes (ex: xnxx + xvideos + pornhub)
-3. Análise de qualidade + organização em pastas
-4. Remux com faststart
-5. Remoção de marcas d'água / logos
+Pipeline Completo - Robodesk (Raspberry Pi 3B)
 
-Uso típico (cron diário):
+Sequência:
+1. Discovery + Download → /Volumes/bkp/velveton/videos
+2. fix_faststart.py nos vídeos baixados
+3. remove_watermark.py nos vídeos
+4. video_quality_organizer.py → organized/
+5. compress_video.py → dia/compress-MM-DD-YYYY.zip
+6. send_videos.py → root@pornvelvet.com e limpeza local
+
+Uso:
 python daily_pipeline.py
 """
 
@@ -23,10 +24,11 @@ from video_crawler_enhanced import VideoCrawler, get_db_config
 from video_quality_organizer import VideoOrganizer
 
 try:
-    from config import VIDEOS_DIR, ORGANIZED_DIR
+    from config import VIDEOS_DIR, ORGANIZED_DIR, DIA_DIR
 except ImportError:
-    VIDEOS_DIR = "/Volumes/Backup01/velveton/videos"
-    ORGANIZED_DIR = "/Volumes/Backup01/velveton/organized"
+    VIDEOS_DIR = "/Volumes/bkp/velveton/videos"
+    ORGANIZED_DIR = "/Volumes/bkp/velveton/organized"
+    DIA_DIR = "/Volumes/bkp/velveton/dia"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -97,39 +99,40 @@ def run_external_script(script_name: str, extra_args: list = None):
         cmd.extend(extra_args)
     logger.info(f"Executando: {' '.join(cmd)}")
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=7200)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=14400)
         if result.returncode == 0:
             logger.info(f"{script_name} concluído com sucesso")
             if result.stdout:
-                logger.info(result.stdout[-500:])
+                logger.info(result.stdout[-800:])
         else:
             logger.error(f"{script_name} falhou (código {result.returncode})")
-            logger.error(result.stderr[-500:] if result.stderr else "sem stderr")
+            logger.error(result.stderr[-800:] if result.stderr else "sem stderr")
+            return False
     except Exception as e:
         logger.error(f"Erro ao executar {script_name}: {e}")
+        return False
+    return True
 
 
 def run_pipeline(
     db_config: dict,
     listing_urls: list,
     max_discover_per_url: int = 30,
-    download_limit: int = 500,
+    download_limit: int = 100,  # menor para RPi 3B
     organized_root: str = ORGANIZED_DIR,
     proxy: str = None,
     dry_run_organize: bool = False,
-    max_concurrent: int = 3,
+    max_concurrent: int = 2,  # conservador para RPi 3B
 ):
     logger.info("=" * 60)
-    logger.info("INICIANDO PIPELINE DIÁRIO")
+    logger.info("INICIANDO PIPELINE COMPLETO (RPi)")
     logger.info("=" * 60)
 
+    # 1. DISCOVERY + DOWNLOAD
     logger.info("--- ETAPA 1: Discovery de URLs ---")
     db_sources = get_sources_from_db(db_config)
     if db_sources:
-        logger.info(f"Encontradas {len(db_sources)} fontes no banco (incluindo manuais)")
         listing_urls = [s["start_url"] for s in db_sources]
-    else:
-        logger.info("Nenhuma fonte no banco, usando arquivo de listagem")
 
     crawler = VideoCrawler(db_config, download_dir=VIDEOS_DIR, proxy=proxy, delay=2.0, max_concurrent=max_concurrent)
     total_discovered = 0
@@ -142,37 +145,52 @@ def run_pipeline(
                 if s["start_url"] == url:
                     mark_source_used(db_config, s["id"])
                     break
-        logger.info(f"Discovery finalizado. Total de URLs novas na fila: {total_discovered}")
+        logger.info(f"Discovery finalizado. URLs novas: {total_discovered}")
     except Exception as e:
-        logger.error(f"Erro na etapa de discovery: {e}")
+        logger.error(f"Erro na discovery: {e}")
     finally:
         crawler.close()
 
-    logger.info("--- ETAPA 2: Download dos vídeos da fila (paralelo por fonte) ---")
+    logger.info("--- ETAPA 2: Download dos vídeos ---")
     crawler = VideoCrawler(db_config, download_dir=VIDEOS_DIR, proxy=proxy, delay=1.5, max_concurrent=max_concurrent)
     try:
         processed = crawler.process_pending(limit=download_limit, download=True, concurrent=True)
-        logger.info(f"Download finalizado. Vídeos processados: {processed}")
+        logger.info(f"Download finalizado. Processados: {processed}")
     except Exception as e:
-        logger.error(f"Erro na etapa de download: {e}")
+        logger.error(f"Erro no download: {e}")
     finally:
         crawler.close()
 
-    logger.info("--- ETAPA 3: Análise de qualidade e organização ---")
+    # 2. FASTSTART nos vídeos baixados (antes de organizar)
+    logger.info("--- ETAPA 3: Remux faststart em videos/ ---")
+    run_external_script("fix_faststart.py", ["--organized", VIDEOS_DIR])
+
+    # 3. REMOÇÃO DE WATERMARK nos vídeos
+    logger.info("--- ETAPA 4: Remoção de marcas d'água em videos/ ---")
+    run_external_script("remove_watermark.py", ["--organized", VIDEOS_DIR])
+
+    # 4. ORGANIZAÇÃO POR QUALIDADE
+    logger.info("--- ETAPA 5: Organização por qualidade ---")
     organizer = VideoOrganizer(db_config, organized_root=organized_root, dry_run=dry_run_organize)
     try:
+        # Tenta do banco primeiro, depois da pasta se necessário
         moved = organizer.organize_all()
-        logger.info(f"Organização finalizada. Vídeos movidos: {moved}")
+        if moved == 0:
+            logger.info("Nenhum no banco, tentando da pasta videos/")
+            organizer.organize_from_folder(VIDEOS_DIR)
+        logger.info(f"Organização finalizada.")
     except Exception as e:
-        logger.error(f"Erro na etapa de organização: {e}")
+        logger.error(f"Erro na organização: {e}")
     finally:
         organizer.close()
 
-    logger.info("--- ETAPA 4: Remux com faststart ---")
-    run_external_script("fix_faststart.py", ["--organized", organized_root])
+    # 5. COMPACTAÇÃO
+    logger.info("--- ETAPA 6: Compactação em zip diário ---")
+    run_external_script("compress_video.py")
 
-    logger.info("--- ETAPA 5: Remoção de marcas d'água ---")
-    run_external_script("remove_watermark.py", ["--organized", organized_root])
+    # 6. ENVIO + LIMPEZA
+    logger.info("--- ETAPA 7: Envio remoto e limpeza ---")
+    run_external_script("send_videos.py")
 
     logger.info("=" * 60)
     logger.info("PIPELINE CONCLUÍDO")
@@ -180,30 +198,22 @@ def run_pipeline(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Pipeline diário completo: Discovery → Download → Organização → Faststart → Watermark")
-    parser.add_argument("--listings", default="discovery_urls_exemplo.txt",
-                        help="Arquivo com URLs de listagem/categoria (uma por linha)")
-    parser.add_argument("--max-discover", type=int, default=30,
-                        help="Máximo de vídeos a descobrir por URL de listagem")
-    parser.add_argument("--download-limit", type=int, default=500,
-                        help="Máximo de vídeos a baixar da fila por execução (padrão 500/dia)")
-    parser.add_argument("--organized-root", default=ORGANIZED_DIR,
-                        help="Pasta raiz onde os vídeos serão organizados")
-    parser.add_argument("--proxy", help="Proxy (opcional)")
-    parser.add_argument("--dry-run-organize", action="store_true",
-                        help="Simular a etapa de organização (não move arquivos)")
-    parser.add_argument("--concurrent", type=int, default=3,
-                        help="Número de downloads simultâneos de fontes diferentes (padrão 3)")
+    parser = argparse.ArgumentParser(description="Pipeline completo RPi: Download → Faststart → Watermark → Organize → Compress → Send")
+    parser.add_argument("--listings", default="discovery_urls_exemplo.txt")
+    parser.add_argument("--max-discover", type=int, default=20)
+    parser.add_argument("--download-limit", type=int, default=50)
+    parser.add_argument("--organized-root", default=ORGANIZED_DIR)
+    parser.add_argument("--proxy")
+    parser.add_argument("--dry-run-organize", action="store_true")
+    parser.add_argument("--concurrent", type=int, default=2)
     args = parser.parse_args()
 
     DB_CONFIG = get_db_config()
 
     listing_urls = load_listing_urls(args.listings)
     if not listing_urls and not get_sources_from_db(DB_CONFIG):
-        logger.error("Nenhuma URL de listagem encontrada. Encerrando.")
+        logger.error("Nenhuma URL de listagem encontrada.")
         sys.exit(1)
-
-    logger.info(f"Carregadas {len(listing_urls)} URLs de listagem (arquivo)")
 
     run_pipeline(
         db_config=DB_CONFIG,
