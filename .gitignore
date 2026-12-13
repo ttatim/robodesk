@@ -1,5 +1,7 @@
 videos/
 organized/
+dia/
+*.zip
 downloads/
 __pycache__/
 *.pyc
