@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
 Envia o arquivo zip diário para o servidor remoto e, após sucesso,
-limpa a pasta organized/ e o zip local.
+limpa a pasta videos/ e o zip local.
 
-Usa rsync (preferido) ou scp.
+Usa rsync.
 Assume que a chave SSH já está configurada para root@pornvelvet.com.
 
 Uso:
@@ -19,9 +19,9 @@ from pathlib import Path
 from datetime import datetime
 
 try:
-    from config import ORGANIZED_DIR, DIA_DIR, REMOTE_HOST, REMOTE_PATH
+    from config import VIDEOS_DIR, DIA_DIR, REMOTE_HOST, REMOTE_PATH
 except ImportError:
-    ORGANIZED_DIR = "/Volumes/bkp/velveton/organized"
+    VIDEOS_DIR = "/Volumes/bkp/velveton/videos"
     DIA_DIR = "/Volumes/bkp/velveton/dia"
     REMOTE_HOST = "root@pornvelvet.com"
     REMOTE_PATH = "/home/velvetclub/public_html/organized/novos"
@@ -56,21 +56,21 @@ def send_file(zip_path: Path, dry_run: bool = False) -> bool:
         print(f"Erro no envio: {e}")
         return False
 
-def cleanup(organized: str, zip_path: Path, dry_run: bool = False):
+def cleanup(videos_dir: str, zip_path: Path, dry_run: bool = False):
     print("Iniciando limpeza local...")
     if dry_run:
-        print(f"[DRY-RUN] Removeria conteúdo de {organized} e {zip_path}")
+        print(f"[DRY-RUN] Removeria conteúdo de {videos_dir} e {zip_path}")
         return
 
-    # Limpa organized/
-    org = Path(organized)
-    if org.exists():
-        for item in org.iterdir():
+    # Limpa videos/
+    vids = Path(videos_dir)
+    if vids.exists():
+        for item in vids.iterdir():
             if item.is_dir():
                 shutil.rmtree(item)
             else:
                 item.unlink()
-        print(f"Pasta {organized} limpa.")
+        print(f"Pasta {videos_dir} limpa.")
 
     # Remove o zip
     if zip_path.exists():
@@ -79,14 +79,14 @@ def cleanup(organized: str, zip_path: Path, dry_run: bool = False):
 
 def main():
     parser = argparse.ArgumentParser(description="Envia zip diário e limpa local")
-    parser.add_argument("--organized", default=ORGANIZED_DIR)
+    parser.add_argument("--videos", default=VIDEOS_DIR)
     parser.add_argument("--dia", default=DIA_DIR)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
     zip_path = find_today_zip(args.dia)
     if send_file(zip_path, args.dry_run):
-        cleanup(args.organized, zip_path, args.dry_run)
+        cleanup(args.videos, zip_path, args.dry_run)
     else:
         print("Envio falhou. Limpeza não realizada.")
 
