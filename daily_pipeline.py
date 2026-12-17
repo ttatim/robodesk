@@ -1,13 +1,13 @@
 """
-Pipeline Completo - Robodesk (Raspberry Pi 3B)
+Pipeline RPi 3B - Robodesk
 
-Sequência:
+Sequência leve (por limitações do RPi):
 1. Discovery + Download → /Volumes/bkp/velveton/videos
 2. fix_faststart.py nos vídeos baixados
-3. remove_watermark.py nos vídeos
-4. video_quality_organizer.py → organized/
-5. compress_video.py → dia/compress-MM-DD-YYYY.zip
-6. send_videos.py → root@pornvelvet.com e limpeza local
+3. compress_video.py → dia/compress-MM-DD-YYYY.zip
+4. send_videos.py → envia zip e limpa local
+
+A verificação de qualidade e organização por pastas fica no servidor.
 
 Uso:
 python daily_pipeline.py
@@ -21,13 +21,11 @@ from pathlib import Path
 import mysql.connector
 
 from video_crawler_enhanced import VideoCrawler, get_db_config
-from video_quality_organizer import VideoOrganizer
 
 try:
-    from config import VIDEOS_DIR, ORGANIZED_DIR, DIA_DIR
+    from config import VIDEOS_DIR, DIA_DIR
 except ImportError:
     VIDEOS_DIR = "/Volumes/bkp/velveton/videos"
-    ORGANIZED_DIR = "/Volumes/bkp/velveton/organized"
     DIA_DIR = "/Volumes/bkp/velveton/dia"
 
 logging.basicConfig(
@@ -104,6 +102,7 @@ def run_external_script(script_name: str, extra_args: list = None):
             logger.info(f"{script_name} concluído com sucesso")
             if result.stdout:
                 logger.info(result.stdout[-800:])
+            return True
         else:
             logger.error(f"{script_name} falhou (código {result.returncode})")
             logger.error(result.stderr[-800:] if result.stderr else "sem stderr")
@@ -111,21 +110,18 @@ def run_external_script(script_name: str, extra_args: list = None):
     except Exception as e:
         logger.error(f"Erro ao executar {script_name}: {e}")
         return False
-    return True
 
 
 def run_pipeline(
     db_config: dict,
     listing_urls: list,
-    max_discover_per_url: int = 30,
-    download_limit: int = 100,  # menor para RPi 3B
-    organized_root: str = ORGANIZED_DIR,
+    max_discover_per_url: int = 20,
+    download_limit: int = 50,
     proxy: str = None,
-    dry_run_organize: bool = False,
-    max_concurrent: int = 2,  # conservador para RPi 3B
+    max_concurrent: int = 2,
 ):
     logger.info("=" * 60)
-    logger.info("INICIANDO PIPELINE COMPLETO (RPi)")
+    logger.info("INICIANDO PIPELINE RPi (download → faststart → compress → send)")
     logger.info("=" * 60)
 
     # 1. DISCOVERY + DOWNLOAD
@@ -161,50 +157,32 @@ def run_pipeline(
     finally:
         crawler.close()
 
-    # 2. FASTSTART nos vídeos baixados (antes de organizar)
+    # 2. FASTSTART
     logger.info("--- ETAPA 3: Remux faststart em videos/ ---")
-    run_external_script("fix_faststart.py", ["--organized", VIDEOS_DIR])
+    if not run_external_script("fix_faststart.py", ["--organized", VIDEOS_DIR]):
+        logger.warning("faststart falhou, continuando mesmo assim...")
 
-    # 3. REMOÇÃO DE WATERMARK nos vídeos
-    logger.info("--- ETAPA 4: Remoção de marcas d'água em videos/ ---")
-    run_external_script("remove_watermark.py", ["--organized", VIDEOS_DIR])
+    # 3. COMPACTAÇÃO
+    logger.info("--- ETAPA 4: Compactação em zip diário ---")
+    if not run_external_script("compress_video.py", ["--source", VIDEOS_DIR]):
+        logger.error("Compactação falhou. Abortando envio.")
+        return
 
-    # 4. ORGANIZAÇÃO POR QUALIDADE
-    logger.info("--- ETAPA 5: Organização por qualidade ---")
-    organizer = VideoOrganizer(db_config, organized_root=organized_root, dry_run=dry_run_organize)
-    try:
-        # Tenta do banco primeiro, depois da pasta se necessário
-        moved = organizer.organize_all()
-        if moved == 0:
-            logger.info("Nenhum no banco, tentando da pasta videos/")
-            organizer.organize_from_folder(VIDEOS_DIR)
-        logger.info(f"Organização finalizada.")
-    except Exception as e:
-        logger.error(f"Erro na organização: {e}")
-    finally:
-        organizer.close()
-
-    # 5. COMPACTAÇÃO
-    logger.info("--- ETAPA 6: Compactação em zip diário ---")
-    run_external_script("compress_video.py")
-
-    # 6. ENVIO + LIMPEZA
-    logger.info("--- ETAPA 7: Envio remoto e limpeza ---")
+    # 4. ENVIO + LIMPEZA
+    logger.info("--- ETAPA 5: Envio remoto e limpeza ---")
     run_external_script("send_videos.py")
 
     logger.info("=" * 60)
-    logger.info("PIPELINE CONCLUÍDO")
+    logger.info("PIPELINE RPi CONCLUÍDO")
     logger.info("=" * 60)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Pipeline completo RPi: Download → Faststart → Watermark → Organize → Compress → Send")
+    parser = argparse.ArgumentParser(description="Pipeline RPi: Download → Faststart → Compress → Send")
     parser.add_argument("--listings", default="discovery_urls_exemplo.txt")
     parser.add_argument("--max-discover", type=int, default=20)
     parser.add_argument("--download-limit", type=int, default=50)
-    parser.add_argument("--organized-root", default=ORGANIZED_DIR)
     parser.add_argument("--proxy")
-    parser.add_argument("--dry-run-organize", action="store_true")
     parser.add_argument("--concurrent", type=int, default=2)
     args = parser.parse_args()
 
@@ -220,9 +198,7 @@ def main():
         listing_urls=listing_urls,
         max_discover_per_url=args.max_discover,
         download_limit=args.download_limit,
-        organized_root=args.organized_root,
         proxy=args.proxy,
-        dry_run_organize=args.dry_run_organize,
         max_concurrent=args.concurrent,
     )
 
